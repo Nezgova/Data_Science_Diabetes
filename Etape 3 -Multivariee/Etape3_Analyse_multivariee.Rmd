@@ -1,0 +1,577 @@
+---
+title: 'Étape 3 : Analyse multivariée (R Notebook)'
+author: ""Réalisé par : Mohammed Nezhari, Soufiane Ait ouchn et Abdelouafi Er-raqui"
+  — Encadré par : Pr. Zineb BOUSBAA"
+date: "Décembre 2026"
+output:
+  html_document:
+    toc: true
+    toc_depth: '2'
+    df_print: paged
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    fig_caption: false
+lang: fr
+subtitle: 'Dataset : Diabetes Health Indicators, BRFSS 2015 (Kaggle), 253 680 personnes'
+geometry: margin=2cm
+fontsize: 11pt
+header-includes:
+- \usepackage{float}
+- \floatplacement{figure}{H}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.width = 9, fig.height = 5.5,
+                      out.width = "92%", comment = "")
+options(width = 95)
+```
+
+# Introduction et choix de la méthode
+
+**Problématique du projet.** Notre projet porte sur la prédiction du diabète à partir des
+indicateurs de santé de l'enquête BRFSS 2015. Après l'analyse univariée (étape 1) et
+l'analyse bivariée de couples de variables numériques (étape 2), nous cherchons maintenant
+à étudier **simultanément** plusieurs facteurs de risque et à voir comment ils se
+regroupent autour du statut diabétique.
+
+**Pourquoi l'AFC et l'ACM ?** Toutes les variables du dataset sont soit binaires (0/1),
+soit ordinales codées par des entiers (GenHlth, Age, Income, Education), soit numériques
+(BMI, MentHlth, PhysHlth). La variable cible `Diabetes_012` est elle-même qualitative
+(0 = non diabétique, 1 = prédiabète, 2 = diabète). Le dataset contient donc de
+nombreuses **variables catégorielles pertinentes**, ce qui justifie l'utilisation des
+méthodes du chapitre 4 :
+
+1. Tableaux de contingence et test du Khi-deux (association entre deux variables).
+2. **AFC** (Analyse Factorielle des Correspondances) sur un tableau croisant deux variables.
+3. **ACM** (Analyse des Correspondances Multiples) sur plusieurs variables à la fois.
+
+Les variables numériques BMI et Age sont découpées en classes pour pouvoir être
+intégrées à ces analyses.
+
+```{r packages}
+library(FactoMineR)   # CA(), MCA()
+library(factoextra)   # graphiques fviz_*
+library(ggplot2)
+```
+
+# Préparation des données
+
+## Chargement
+
+```{r chargement}
+fichier <- "diabetes_012_health_indicators_BRFSS2015.csv"
+if (!file.exists(fichier)) fichier <- file.path("..", fichier)
+df <- read.csv(fichier)
+cat("Nombre de personnes :", nrow(df), " | Nombre de variables :", ncol(df), "\n")
+```
+
+## Choix des variables catégorielles
+
+Nous retenons les variables les plus liées au diabète d'après la littérature (étape 0)
+et nos analyses précédentes (étapes 1 et 2), en couvrant les trois familles de facteurs :
+
+| Famille | Variable d'origine | Variable recodée | Modalités |
+|---|---|---|---|
+| Cible | Diabetes_012 | `Diabete` | Non_diab, Prediab, Diabete |
+| Cardio-métabolique | HighBP | `HTA` | HTA_non, HTA_oui |
+| Cardio-métabolique | HighChol | `Chol` | Chol_non, Chol_oui |
+| Cardio-métabolique | BMI (numérique) | `IMC` | <25, 25-30, 30-35, 35+ (classes OMS) |
+| État de santé | GenHlth (1 à 5) | `Sante` | Excellente, TresBonne, Bonne, Moyenne, Mauvaise |
+| État de santé | DiffWalk | `DiffMarche` | Marche_ok, Marche_diff |
+| Mode de vie | PhysActivity | `Activite` | Activ_non, Activ_oui |
+| Socio-démographique | Age (13 tranches) | `Age` | 18-39, 40-54, 55-69, 70+ |
+| Socio-démographique | Income (1 à 8) | `Revenu` | <25k, 25-50k, 50k+ (dollars) |
+
+**Regroupements.** Les 13 tranches d'âge et les 8 niveaux de revenu sont regroupés pour
+éviter des modalités trop nombreuses et de faible effectif, qui perturbent l'ACM (une
+modalité rare a une coordonnée extrême et une contribution exagérée). Pour l'IMC, la
+classe « maigreur » (< 18,5) ne représente que 1,2 % des personnes : dans l'ACM elle est
+fusionnée avec la corpulence normale (< 25). Elle est conservée séparément dans l'AFC.
+
+```{r recodage}
+d <- data.frame(
+  Diabete    = factor(df$Diabetes_012, 0:2, c("Non_diab", "Prediab", "Diabete")),
+  HTA        = factor(df$HighBP, 0:1, c("HTA_non", "HTA_oui")),
+  Chol       = factor(df$HighChol, 0:1, c("Chol_non", "Chol_oui")),
+  IMC        = cut(df$BMI, c(0, 25, 30, 35, Inf), right = FALSE,
+                   labels = c("IMC_<25", "IMC_25-30", "IMC_30-35", "IMC_35+")),
+  Sante      = factor(df$GenHlth, 1:5, c("Sante_Excellente", "Sante_TresBonne",
+                      "Sante_Bonne", "Sante_Moyenne", "Sante_Mauvaise")),
+  Age        = cut(df$Age, c(0, 4, 7, 10, 13),
+                   labels = c("Age_18-39", "Age_40-54", "Age_55-69", "Age_70+")),
+  Activite   = factor(df$PhysActivity, 0:1, c("Activ_non", "Activ_oui")),
+  Revenu     = cut(df$Income, c(0, 4, 6, 8),
+                   labels = c("Rev_<25k", "Rev_25-50k", "Rev_50k+")),
+  DiffMarche = factor(df$DiffWalk, 0:1, c("Marche_ok", "Marche_diff"))
+)
+# IMC en 5 classes OMS (utilisé pour l'AFC)
+IMC5 <- cut(df$BMI, c(0, 18.5, 25, 30, 35, Inf), right = FALSE,
+            labels = c("Maigreur", "Normal", "Surpoids", "Obesite_I", "Obesite_II+"))
+summary(d)
+```
+
+**Lecture rapide.** Il n'y a aucune valeur manquante. Seuls 1,8 % des individus sont
+prédiabétiques et 13,9 % diabétiques : la variable cible est très déséquilibrée, ce qu'il
+faudra garder en tête pour la modalité « Prediab » (faible effectif).
+
+# Tableaux de contingence et test du Khi-deux
+
+## Exemple détaillé : IMC × Diabète
+
+```{r contingence-imc}
+tab_imc <- table(IMC5, d$Diabete)
+addmargins(tab_imc)                          # effectifs observés
+round(100 * prop.table(tab_imc, 1), 1)       # profils-lignes (%)
+```
+
+```{r mosaic, fig.height=4.5}
+mosaicplot(tab_imc, color = c("#9ecae1", "#fdae6b", "#e6550d"), shade = FALSE,
+           main = "Profils de diabète selon la classe d'IMC", las = 1,
+           xlab = "Classe d'IMC", ylab = "Statut diabétique")
+```
+
+**Interprétation.** La part de diabétiques augmente régulièrement avec la corpulence :
+5,4 % chez les personnes maigres, 5,7 % pour un IMC normal, 11,4 % en surpoids, 19,2 % en
+obésité modérée et 29,9 % en obésité sévère (IMC $\geq$ 35), soit un taux environ **5 fois
+plus élevé** qu'en corpulence normale. La part de prédiabète suit la même tendance (de
+1,0 % à 3,1 %). Les profils-lignes sont donc très différents : il y a une association
+apparente entre IMC et diabète, que l'on teste maintenant.
+
+**Test du Khi-deux.** H0 : IMC et statut diabétique sont indépendants ;
+H1 : ils sont liés.
+
+```{r khi2-imc}
+test_imc <- chisq.test(tab_imc)
+test_imc
+min(test_imc$expected)          # condition : effectifs théoriques >= 5
+round(test_imc$stdres, 1)       # résidus standardisés
+```
+
+**Interprétation.**
+
+* Le plus petit effectif théorique vaut 57, donc toutes les cases dépassent 5 : le test
+  est valide.
+* $\chi^2$ = 14 251 avec 8 degrés de liberté ((5 − 1) × (3 − 1)) et une p-value < 2,2e-16 :
+  on rejette H0, **l'IMC et le diabète sont liés**.
+* Les résidus standardisés indiquent les cases responsables de la dépendance : un résidu
+  > 2 signale une sur-représentation, < −2 une sous-représentation. Le diabète est
+  fortement sur-représenté chez les obèses (+39,8 et +91,8) et sous-représenté chez les
+  personnes de corpulence normale (−73,2). Les non-diabétiques présentent le schéma inverse.
+
+## Khi-deux entre le diabète et chaque variable retenue
+
+Avec 253 680 individus, le Khi-deux est presque toujours significatif, même pour une
+liaison faible, car la statistique est proportionnelle à n. Pour **comparer l'intensité**
+des liaisons, nous calculons aussi le **V de Cramér**,
+$V = \sqrt{\chi^2 / (n \times (\min(L, C) - 1))}$, compris entre 0 (indépendance) et 1
+(liaison parfaite).
+
+```{r khi2-tous}
+cramer <- function(x, y) {
+  t <- table(x, y)
+  ch <- suppressWarnings(chisq.test(t, correct = FALSE))
+  c(khi2 = unname(ch$statistic), ddl = unname(ch$parameter),
+    p_value = ch$p.value, V_Cramer = sqrt(unname(ch$statistic) / (sum(t) * (min(dim(t)) - 1))))
+}
+res <- t(sapply(d[, -1], cramer, y = d$Diabete))
+res <- as.data.frame(res[order(-res[, "V_Cramer"]), ])
+res$khi2 <- round(res$khi2); res$V_Cramer <- round(res$V_Cramer, 3)
+res$p_value <- format.pval(res$p_value, digits = 3)
+res
+```
+
+```{r taux-diab, fig.height=4}
+# Taux de diabète (%) par modalité de chaque variable
+taux <- do.call(rbind, lapply(names(d)[-1], function(v) {
+  p <- prop.table(table(d[[v]], d$Diabete), 1)[, "Diabete"]
+  data.frame(variable = v, modalite = names(p), taux = 100 * as.numeric(p))
+}))
+ggplot(taux, aes(x = reorder(modalite, taux), y = taux)) +
+  geom_col(fill = "#3182bd") + coord_flip() +
+  geom_hline(yintercept = 13.9, linetype = "dashed", colour = "red") +
+  labs(x = NULL, y = "% de diabétiques", title = "Taux de diabète par modalité",
+       subtitle = "Ligne rouge : taux global (13,9 %)") + theme_minimal(base_size = 10)
+```
+
+**Interprétation.**
+
+* Les 8 tests rejettent H0 (p-value $\approx$ 0) : **chaque variable est liée au diabète**.
+* Le V de Cramér permet de les classer. Les liaisons les plus fortes concernent
+  l'hypertension (V = 0,27), la difficulté à marcher (0,22), la santé générale (0,22) et
+  le cholestérol (0,21). Viennent ensuite l'IMC (0,17), l'âge (0,13), l'activité physique
+  (0,12) et le revenu (0,12).
+* Ces valeurs restent modérées (aucune ne dépasse 0,3) : **aucun facteur ne suffit seul**
+  à expliquer le diabète. Cela motive une analyse multivariée qui étudie les facteurs
+  ensemble.
+* Le graphique montre les modalités « à risque » : santé mauvaise (37,9 % de diabétiques),
+  difficulté à marcher (30,7 %), IMC $\geq$ 35 (29,9 %), hypertension (24,4 %), revenu < 25 k\$
+  (22,7 %), cholestérol élevé (22,0 %), sédentarité (21,1 %), âge $\geq$ 70 ans (20,7 %).
+
+## Associations entre les variables explicatives
+
+```{r cramer-matrice, fig.height=5}
+vars <- names(d)
+M <- outer(vars, vars, Vectorize(function(a, b) cramer(d[[a]], d[[b]])["V_Cramer"]))
+dimnames(M) <- list(vars, vars)
+Mdf <- as.data.frame(as.table(M))
+ggplot(Mdf, aes(Var1, Var2, fill = Freq)) + geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.2f", Freq)), size = 3.2) +
+  scale_fill_gradient(low = "white", high = "#de2d26", limits = c(0, 1), name = "V") +
+  labs(x = NULL, y = NULL, title = "V de Cramér entre toutes les variables") +
+  theme_minimal(base_size = 10) + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+**Interprétation.** Les variables explicatives sont aussi liées entre elles. La liaison la
+plus forte relie la santé générale et la difficulté à marcher (V = 0,50). L'hypertension
+est liée à l'âge (0,34), au cholestérol (0,30) et à la santé générale (0,30). Le revenu
+est lié à la difficulté à marcher (0,30) et à la santé (0,26). Ces facteurs ne sont donc
+pas indépendants : ils forment des **profils** de personnes, que l'ACM va permettre de
+visualiser.
+
+# Analyse Factorielle des Correspondances (AFC) : IMC × Diabète
+
+L'AFC décrit la structure du tableau de contingence `tab_imc` (5 classes d'IMC × 3
+statuts). Le nombre maximal d'axes est min(5, 3) − 1 = **2**.
+
+```{r afc}
+afc <- CA(as.data.frame.matrix(tab_imc), graph = FALSE)
+```
+
+## Valeurs propres et inertie
+
+```{r afc-eig}
+round(afc$eig, 5)
+inertie_totale <- sum(afc$eig[, 1])
+cat("Inertie totale (phi2) :", round(inertie_totale, 5),
+    " | n x phi2 =", round(nrow(d) * inertie_totale), "(= khi2 du test)\n")
+```
+
+```{r afc-scree, fig.height=3.5}
+fviz_screeplot(afc, addlabels = TRUE, main = "AFC : pourcentage d'inertie par axe")
+```
+
+**Interprétation.**
+
+* L'inertie totale vaut $\varphi^2$ = 0,0562, et n × $\varphi^2$ = 14 251 redonne exactement le $\chi^2$ du test :
+  l'inertie mesure l'écart à l'indépendance.
+* L'inertie est faible en valeur absolue (V de Cramér = $\sqrt{0{,}0562/2}$ $\approx$ 0,17), ce qui
+  confirme une liaison réelle mais modérée.
+* Le **premier axe concentre 99,9 % de l'inertie**, le second seulement 0,1 %. La
+  liaison entre IMC et diabète est donc presque **unidimensionnelle** : c'est un seul
+  gradient qui oppose faible et forte corpulence.
+
+## Contributions et qualité de représentation
+
+```{r afc-tables}
+cat("--- Lignes (classes d'IMC) ---\n")
+round(cbind(coord = afc$row$coord[, 1], contrib = afc$row$contrib[, 1],
+            cos2 = afc$row$cos2[, 1]), 3)
+cat("--- Colonnes (statut diabétique) ---\n")
+round(cbind(coord1 = afc$col$coord[, 1], contrib1 = afc$col$contrib[, 1],
+            cos2_1 = afc$col$cos2[, 1], coord2 = afc$col$coord[, 2],
+            contrib2 = afc$col$contrib[, 2]), 3)
+```
+
+```{r afc-contrib, fig.height=3.5}
+library(gridExtra)
+grid.arrange(
+  fviz_contrib(afc, choice = "row", axes = 1, title = "Contribution des lignes (axe 1)"),
+  fviz_contrib(afc, choice = "col", axes = 1, title = "Contribution des colonnes (axe 1)"),
+  ncol = 2)
+```
+
+**Interprétation.**
+
+* **Contributions (axe 1).** L'axe 1 est construit surtout par « Obesite_II+ » (54,8 %)
+  et « Normal » (30,1 %), puis « Obesite_I » (9,9 %). Côté colonnes, « Diabete » apporte
+  79,4 % et « Non_diab » 15,6 %. La ligne en pointillés rouges indique la contribution
+  moyenne : les modalités au-dessus sont celles qui définissent l'axe.
+* **Qualité de représentation.** Tous les cos² sur l'axe 1 sont supérieurs à 0,98 : toutes
+  les modalités sont presque parfaitement représentées par ce seul axe.
+* **Axe 2.** Il porte très peu d'inertie et est construit presque seulement par
+  « Prediab » (93,2 % de contribution). Il ne doit pas être sur-interprété : il traduit le
+  fait que le profil des prédiabétiques n'est pas exactement intermédiaire entre les deux
+  autres groupes, mais cet écart est négligeable.
+
+## Plan factoriel
+
+```{r afc-biplot, fig.height=5}
+fviz_ca_biplot(afc, repel = TRUE, col.row = "#2b8cbe", col.col = "#e6550d",
+               title = "AFC IMC × Diabète : plan factoriel (1,2)")
+```
+
+**Interprétation du plan.**
+
+* Sur l'axe 1, les classes d'IMC sont **rangées dans l'ordre croissant** de corpulence :
+  Maigreur (−0,26) et Normal (−0,25) à gauche, Surpoids (−0,08) près du centre, puis
+  Obesite_I (+0,16) et Obesite_II+ (+0,48) à droite. L'AFC retrouve l'ordre naturel de la
+  variable sans qu'on le lui ait indiqué.
+* Les statuts sont aussi ordonnés : Non_diab (−0,10) à gauche, Prediab (+0,39) et Diabete
+  (+0,57) à droite.
+* **Associations entre modalités** (proximité sur un même côté de l'axe) :
+  corpulence normale ou maigreur $\leftrightarrow$ non diabétique ; obésité (surtout sévère) $\leftrightarrow$ diabète et
+  prédiabète. Le surpoids, proche de l'origine, a un profil proche du profil moyen.
+* Maigreur et Normal sont confondus : être en dessous de 25 d'IMC n'apporte pas de
+  protection supplémentaire, le risque augmente surtout à partir de 30.
+* Le prédiabète se place du côté du diabète : il partage les mêmes facteurs de risque, ce
+  qui est cohérent avec le fait qu'il en est souvent l'étape précédente.
+
+# Analyse des Correspondances Multiples (ACM)
+
+## Paramétrage
+
+L'ACM porte sur **8 variables actives** (HTA, Chol, IMC, Sante, Age, Activite, Revenu,
+DiffMarche), soit 24 modalités, et sur les 253 680 individus. La variable cible
+**Diabete est mise en variable supplémentaire** (`quali.sup`) : elle ne participe pas à la
+construction des axes, mais elle est projetée ensuite sur le plan. On vérifie ainsi si les
+profils de facteurs de risque, construits **sans connaître** le statut diabétique,
+séparent bien les diabétiques des non-diabétiques. C'est exactement la question de notre
+problématique de prédiction.
+
+```{r acm}
+acm <- MCA(d, quali.sup = 1, graph = FALSE)
+```
+
+## Valeurs propres et inertie
+
+```{r acm-eig}
+round(head(acm$eig, 10), 4)
+p <- 8                                   # nombre de variables actives
+K <- sum(sapply(d[, -1], nlevels))       # nombre total de modalités actives
+cat("Inertie totale = K/p - 1 =", K, "/", p, "- 1 =", K / p - 1, "\n")
+cat("Valeur propre moyenne = 1/p =", 1 / p, "\n")
+```
+
+```{r acm-scree, fig.height=3.5}
+fviz_screeplot(acm, addlabels = TRUE, ncp = 10, main = "ACM : pourcentage d'inertie par axe")
+```
+
+**Correction de Benzécri.** En ACM, les pourcentages d'inertie sont mécaniquement faibles
+(le tableau disjonctif complet introduit une inertie artificielle). On applique la
+correction de Benzécri aux valeurs propres supérieures à 1/p :
+$\lambda^{*} = \left(\frac{p}{p-1}\right)^2 \left(\lambda - \frac{1}{p}\right)^2$.
+
+```{r benzecri}
+lambda <- acm$eig[, 1]
+lambda <- lambda[lambda > 1 / p]
+benz <- ((p / (p - 1)) * (lambda - 1 / p))^2
+round(data.frame(valeur_propre = lambda, corrigee = benz,
+                 pct_corrige = 100 * benz / sum(benz),
+                 pct_cumule = cumsum(100 * benz / sum(benz))), 4)
+```
+
+**Interprétation.**
+
+* L'inertie totale vaut 24/8 − 1 = 2, répartie sur 16 axes. La valeur propre moyenne est
+  1/8 = 0,125.
+* Le premier axe ($\lambda_1$ = 0,310) porte 15,5 % de l'inertie brute, le deuxième 8,5 % ; les
+  axes suivants sont tous proches de la moyenne 0,125 (de 7,2 % à 6,2 %). Le diagramme
+  montre un **coude net après l'axe 1** et un second, plus faible, après l'axe 2.
+* Après correction de Benzécri, l'axe 1 représente **93,1 %** de l'inertie « utile » et
+  les deux premiers axes **98,4 %**. Le plan (1,2) résume donc l'essentiel de la
+  structure : nous l'interprétons en priorité. L'axe 3 (1,0 % corrigé) est commenté
+  brièvement.
+
+## Liaison des variables avec les axes
+
+```{r acm-eta2, fig.height=4.5}
+round(acm$var$eta2[, 1:3], 3)
+fviz_mca_var(acm, choice = "mca.cor", repel = TRUE,
+             title = "Rapports de corrélation (eta²) des variables avec les axes 1 et 2")
+```
+
+**Interprétation.** Le rapport de corrélation $\eta^2$ mesure la liaison entre une variable et un
+axe.
+
+* **Axe 1** : fortement lié à la santé générale ($\eta^2$ = 0,54), à la difficulté à marcher
+  (0,46) et à l'hypertension (0,37), puis au revenu (0,29). C'est un axe d'**état de santé
+  global**.
+* **Axe 2** : lié à la santé générale (0,28), au cholestérol (0,21), à l'IMC (0,20) et à
+  l'âge (0,20).
+* **Axe 3** (non représenté) : dominé par l'âge (0,62), puis l'IMC (0,28) et le revenu
+  (0,23).
+* Le diabète, projeté en supplémentaire, a un $\eta^2$ de 0,153 avec l'axe 1, contre 0,003 et
+  0,002 avec les axes 2 et 3 : **le diabète est presque uniquement lié à l'axe 1**.
+
+## Contributions des modalités
+
+```{r acm-contrib, fig.height=4}
+grid.arrange(
+  fviz_contrib(acm, choice = "var", axes = 1, top = 12, title = "Contributions à l'axe 1"),
+  fviz_contrib(acm, choice = "var", axes = 2, top = 12, title = "Contributions à l'axe 2"),
+  ncol = 2)
+```
+
+```{r acm-contrib-table}
+round(cbind(coord1 = acm$var$coord[, 1], ctr1 = acm$var$contrib[, 1],
+            coord2 = acm$var$coord[, 2], ctr2 = acm$var$contrib[, 2]), 2)
+```
+
+**Interprétation.** La contribution moyenne d'une modalité est 100/24 $\approx$ 4,2 %
+(ligne pointillée rouge).
+
+* **Axe 1.** Les modalités qui contribuent le plus sont : Marche_diff (15,5 %), HTA_oui
+  (8,6 %), Sante_Moyenne (6,8 %), Rev_<25k (6,7 %), Activ_non (6,7 %), HTA_non (6,5 %),
+  Sante_Mauvaise (6,3 %) et Sante_Excellente (5,6 %). Toutes les modalités défavorables
+  ont une coordonnée **positive**, les favorables une coordonnée **négative**. L'axe 1
+  oppose donc les personnes **en bonne santé** (santé excellente, sans HTA, actives, revenu
+  $\geq$ 50 k\$, jeunes) aux personnes **cumulant les facteurs de risque** (santé moyenne ou
+  mauvaise, difficulté à marcher, HTA, cholestérol, sédentarité, faible revenu, IMC $\geq$ 35,
+  âge $\geq$ 70 ans).
+* **Axe 2.** Les plus fortes contributions sont Chol_oui (9,1 %), Age_18-39 (8,8 %),
+  Rev_<25k (8,7 %), Sante_Mauvaise (8,5 %), Chol_non (6,7 %), Marche_diff (6,4 %),
+  HTA_oui (6,1 %) et IMC_<25 (6,0 %). Il oppose, en haut, les modalités **extrêmes**
+  (jeunes, IMC < 25, santé excellente d'un côté ; santé mauvaise, revenu faible, IMC $\geq$ 35
+  de l'autre) aux modalités **intermédiaires** en bas (55-69 ans, cholestérol, HTA,
+  surpoids et obésité modérée, santé bonne ou très bonne). C'est l'**effet Guttman** (effet
+  « fer à cheval ») classique lorsque des variables ordinales forment un même gradient :
+  l'axe 2 traduit surtout la courbure du gradient de l'axe 1.
+
+## Qualité de représentation (cos²)
+
+```{r acm-cos2, fig.height=4}
+fviz_cos2(acm, choice = "var", axes = 1:2, title = "Qualité de représentation sur le plan (1,2)")
+```
+
+**Interprétation.** Les modalités les mieux représentées sur le plan (1,2) sont
+Marche_diff et Marche_ok (cos² = 0,57), HTA (0,52), Chol (0,43), Rev_<25k (0,37),
+Sante_Mauvaise (0,28), Activ_oui/non (0,28), Rev_50k+ (0,28) et Age_18-39 (0,25). Leur
+position sur le plan peut être interprétée sans risque. En revanche, IMC_25-30 (0,08),
+IMC_30-35 (0,07), Age_40-54 (0,06) et Rev_25-50k (0,04) sont mal représentées : ces
+modalités intermédiaires sont surtout expliquées par l'axe 3 (âge) et leur proximité
+apparente avec d'autres points du plan doit être interprétée avec prudence.
+
+## Plan factoriel des modalités
+
+```{r acm-plan, fig.height=6.5}
+fviz_mca_var(acm, repel = TRUE, col.var = "cos2",
+             gradient.cols = c("#9ecae1", "#3182bd", "#08306b"),
+             col.quali.sup = "red", shape.var = 17,
+             title = "ACM : plan (1,2) des modalités (Diabete en supplémentaire, en rouge)") +
+  theme_minimal()
+```
+
+```{r acm-sup}
+cat("Coordonnées des modalités supplémentaires :\n")
+round(acm$quali.sup$coord[, 1:2], 3)
+cat("Valeurs-test (|v| > 2 : position significativement différente de l'origine) :\n")
+round(acm$quali.sup$v.test[, 1:2], 1)
+```
+
+**Interprétation du plan (1,2).**
+
+* **Côté gauche (axe 1 négatif)** : Sante_Excellente, Sante_TresBonne, Age_18-39,
+  Age_40-54, IMC_<25, HTA_non, Chol_non, Rev_50k+, Activ_oui, Marche_ok. C'est le profil
+  « jeune, aisé, actif, en bonne santé ».
+* **Côté droit (axe 1 positif)** : Sante_Moyenne, Sante_Mauvaise, Marche_diff, Activ_non,
+  Rev_<25k, IMC_35+, HTA_oui, Chol_oui, Age_70+. C'est le profil « âgé, défavorisé,
+  sédentaire, avec des pathologies cardio-métaboliques ».
+* **Associations remarquables** :
+  * HTA_oui et Chol_oui sont très proches (bas à droite) : hypertension et cholestérol
+    vont ensemble, avec l'âge 55-69 ans.
+  * Sante_Mauvaise, Marche_diff, Rev_<25k et Activ_non forment un groupe (haut à droite) :
+    mauvaise santé perçue, handicap, pauvreté et sédentarité se cumulent.
+  * IMC_35+ est proche de ce dernier groupe (haut à droite) : l'obésité sévère accompagne
+    surtout la mauvaise santé perçue, la sédentarité et le faible revenu.
+  * Age_18-39 et IMC_<25 sont proches de Sante_Excellente (haut à gauche).
+* **Variable supplémentaire Diabete** : Non_diab est projeté à gauche (−0,17), Prediab
+  (+0,61) et Diabete (+0,94) nettement à droite sur l'axe 1. Les valeurs-test sur l'axe 1
+  (−196 ; +42 ; +190) sont très largement supérieures à 2 en valeur absolue : la position
+  des diabétiques est significativement différente du centre. **Le diabète se place du
+  côté du cumul des facteurs de risque**, entre le groupe « HTA / cholestérol » et le
+  groupe « mauvaise santé / difficulté à marcher ». Sur l'axe 2, les valeurs-test sont
+  plus faibles (−24 pour Diabete) : la position verticale est peu discriminante.
+
+## Nuage des individus selon le statut diabétique
+
+Pour la lisibilité, nous représentons un échantillon aléatoire de 5 000 individus
+(253 680 points seraient illisibles), avec les ellipses de confiance des barycentres
+calculées sur l'ensemble des individus.
+
+```{r acm-ind, fig.height=5.5}
+set.seed(42)
+ech <- sample(nrow(d), 5000)
+ind <- data.frame(Dim1 = acm$ind$coord[ech, 1], Dim2 = acm$ind$coord[ech, 2],
+                  Diabete = d$Diabete[ech])
+bary <- aggregate(acm$ind$coord[, 1:2], list(Diabete = d$Diabete), mean)
+names(bary)[2:3] <- c("Dim1", "Dim2")
+ggplot(ind, aes(Dim1, Dim2, colour = Diabete)) +
+  geom_jitter(alpha = 0.35, size = 0.8, width = 0.03, height = 0.03) +
+  stat_ellipse(level = 0.68, linewidth = 1) +
+  geom_point(data = bary, size = 5, shape = 18) +
+  scale_colour_manual(values = c("#3182bd", "#fdae6b", "#de2d26")) +
+  geom_hline(yintercept = 0, linetype = "dashed") + geom_vline(xintercept = 0, linetype = "dashed") +
+  labs(title = "Individus sur le plan (1,2) colorés par statut diabétique",
+       subtitle = "Losanges : barycentres de chaque groupe ; ellipses à 68 %",
+       x = sprintf("Dim 1 (%.1f %%)", acm$eig[1, 2]), y = sprintf("Dim 2 (%.1f %%)", acm$eig[2, 2])) +
+  theme_minimal()
+```
+
+```{r acm-ind-boxplot, fig.height=3.5}
+boxplot(acm$ind$coord[, 1] ~ d$Diabete, col = c("#3182bd", "#fdae6b", "#de2d26"),
+        horizontal = TRUE, las = 1, xlab = "Coordonnée sur l'axe 1", ylab = "",
+        main = "Coordonnée des individus sur l'axe 1 selon le statut diabétique")
+round(tapply(acm$ind$coord[, 1], d$Diabete, median), 3)
+```
+
+**Interprétation.**
+
+* Les non-diabétiques sont répartis sur tout le plan, avec une concentration à gauche
+  (bonne santé). Les diabétiques se concentrent nettement à droite de l'axe 1.
+* Les médianes de la coordonnée sur l'axe 1 le confirment : environ −0,17 pour les
+  non-diabétiques contre +0,29 pour les prédiabétiques et +0,49 pour les diabétiques.
+* Les distributions se chevauchent toutefois : un individu avec un profil à risque n'est
+  pas forcément diabétique, et inversement. Les facteurs étudiés **augmentent le risque**
+  sans le déterminer complètement, ce qui était déjà visible avec les V de Cramér modérés.
+
+## Axe 3 (complément)
+
+```{r acm-plan13, fig.height=5.5}
+fviz_mca_var(acm, axes = c(1, 3), repel = TRUE, col.var = "#3182bd", col.quali.sup = "red",
+             title = "ACM : plan (1,3) des modalités") + theme_minimal()
+```
+
+**Interprétation.** L'axe 3 est un axe d'**âge** : Age_70+ (contribution 31,6 %) et
+Age_40-54 (16,3 %) s'opposent, accompagnés du revenu intermédiaire (Rev_25-50k, 12,2 %,
+du côté des plus âgés) et de l'IMC (IMC_35+ du côté des 40-54 ans, 11,5 %). Il indique
+que l'obésité sévère est plus fréquente chez les 40-54 ans que chez les 70 ans et plus.
+Les modalités du diabète sont presque à zéro sur cet axe ($\eta^2$ = 0,002) : cette opposition
+d'âge n'apporte pas d'information supplémentaire sur le diabète une fois l'axe 1 pris en
+compte.
+
+# Conclusion en lien avec la problématique
+
+1. **Tests du Khi-deux.** Les 8 facteurs retenus sont tous significativement liés au
+   diabète (p-value $\approx$ 0). Avec un échantillon aussi grand, c'est le **V de Cramér** qui
+   permet de les hiérarchiser : hypertension (0,27), difficulté à marcher, santé générale
+   (0,22), cholestérol (0,21), IMC (0,17), puis âge, activité physique et revenu (0,12 à
+   0,13). Aucune liaison n'est forte isolément.
+
+2. **AFC IMC × Diabète.** La liaison est **unidimensionnelle** (99,9 % de l'inertie sur
+   l'axe 1) et **ordonnée** : le risque de diabète augmente régulièrement avec la classe
+   d'IMC, surtout à partir de l'obésité (IMC $\geq$ 30). Le prédiabète a un profil proche du
+   diabète.
+
+3. **ACM.** Le premier axe (93 % de l'inertie après correction de Benzécri) est un
+   **gradient de risque de santé** qui rassemble hypertension, cholestérol, obésité
+   sévère, mauvaise santé perçue, difficulté à marcher, sédentarité, faible revenu et âge
+   avancé. La variable Diabete, projetée **sans avoir participé** à la construction des
+   axes, s'aligne sur ce gradient (valeur-test de +190 pour Diabete), ce qui confirme que
+   ces facteurs **décrivent bien le profil des diabétiques**. L'axe 2 traduit un effet
+   Guttman et l'axe 3 un effet d'âge, tous deux presque indépendants du diabète.
+
+4. **Conséquences pour la suite du projet (modélisation prédictive).**
+   * Les variables HTA, Chol, IMC, Sante, DiffMarche, Age, Activite et Revenu sont
+     **pertinentes** pour prédire le diabète et doivent être conservées.
+   * Elles sont **corrélées entre elles** (par exemple Sante–DiffMarche, V = 0,50 ;
+     HTA–Age, 0,34) : il faudra surveiller la redondance (multicolinéarité) dans les
+     modèles, ou utiliser des coordonnées factorielles comme variables synthétiques. La
+     coordonnée sur l'axe 1 de l'ACM est un candidat naturel de **score de risque**.
+   * Le recouvrement des groupes sur le plan factoriel montre que la séparation
+     diabétiques / non-diabétiques restera **imparfaite** avec ces seules variables.
+   * La modalité Prediab, rare (1,8 %) et proche de Diabete dans toutes les analyses,
+     pourrait être regroupée avec Diabete pour obtenir une cible binaire mieux équilibrée.
